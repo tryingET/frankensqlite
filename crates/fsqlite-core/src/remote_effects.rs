@@ -721,7 +721,8 @@ impl Executor {
 
             loop {
                 if cx.checkpoint().is_err() {
-                    self.bulkhead.cancel_entry(entry_id);
+                    let now = admission_now();
+                    self.bulkhead.cancel_entry(entry_id, now);
                     let snapshot = self.snapshot();
                     warn!(
                         bead_id = BEAD_ID,
