@@ -24427,6 +24427,244 @@ fn test_conformance_trigger_after_delete_s348() {
 }
 
 #[test]
+fn test_conformance_fk_no_action_after_delete_trigger_repair_s348a() {
+    let fconn = Connection::open(":memory:").unwrap();
+    let rconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child_immediate(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE NO ACTION)",
+        "CREATE TABLE child_deferred(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TRIGGER parent_after_delete AFTER DELETE ON parent BEGIN UPDATE child_immediate SET parent_id = NULL WHERE parent_id = OLD.id; UPDATE child_deferred SET parent_id = NULL WHERE parent_id = OLD.id; END",
+        "INSERT INTO parent VALUES(1)",
+        "INSERT INTO child_immediate VALUES(10, 1)",
+        "INSERT INTO child_deferred VALUES(20, 1)",
+        "DELETE FROM parent WHERE id = 1",
+    ] {
+        fconn.execute(sql).unwrap();
+        rconn.execute_batch(sql).unwrap();
+    }
+
+    let queries = [
+        "SELECT id FROM parent ORDER BY id",
+        "SELECT id, parent_id FROM child_immediate ORDER BY id",
+        "SELECT id, parent_id FROM child_deferred ORDER BY id",
+        "PRAGMA foreign_key_check",
+    ];
+    let mismatches = oracle_compare(&fconn, &rconn, &queries);
+    assert!(
+        mismatches.is_empty(),
+        "NO ACTION AFTER DELETE repair mismatches:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn test_conformance_fk_restrict_precedes_after_delete_trigger_s348b() {
+    let fconn = Connection::open(":memory:").unwrap();
+    let rconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TRIGGER parent_after_delete AFTER DELETE ON parent BEGIN UPDATE child SET parent_id = NULL WHERE parent_id = OLD.id; END",
+        "INSERT INTO parent VALUES(1)",
+        "INSERT INTO child VALUES(10, 1)",
+    ] {
+        fconn.execute(sql).unwrap();
+        rconn.execute_batch(sql).unwrap();
+    }
+
+    assert!(fconn.execute("DELETE FROM parent WHERE id = 1").is_err());
+    assert!(
+        rconn
+            .execute_batch("DELETE FROM parent WHERE id = 1")
+            .is_err()
+    );
+
+    let queries = [
+        "SELECT id FROM parent ORDER BY id",
+        "SELECT id, parent_id FROM child ORDER BY id",
+        "PRAGMA foreign_key_check",
+    ];
+    let mismatches = oracle_compare(&fconn, &rconn, &queries);
+    assert!(
+        mismatches.is_empty(),
+        "RESTRICT timing mismatches:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn test_conformance_fk_unrepaired_no_action_delete_rolls_back_s348c() {
+    let fconn = Connection::open(":memory:").unwrap();
+    let rconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE NO ACTION)",
+        "INSERT INTO parent VALUES(1)",
+        "INSERT INTO child VALUES(10, 1)",
+    ] {
+        fconn.execute(sql).unwrap();
+        rconn.execute_batch(sql).unwrap();
+    }
+
+    assert!(fconn.execute("DELETE FROM parent WHERE id = 1").is_err());
+    assert!(
+        rconn
+            .execute_batch("DELETE FROM parent WHERE id = 1")
+            .is_err()
+    );
+
+    let queries = [
+        "SELECT id FROM parent ORDER BY id",
+        "SELECT id, parent_id FROM child ORDER BY id",
+        "PRAGMA foreign_key_check",
+    ];
+    let mismatches = oracle_compare(&fconn, &rconn, &queries);
+    assert!(
+        mismatches.is_empty(),
+        "unrepaired NO ACTION rollback mismatches:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn test_conformance_fk_no_action_nested_trigger_late_repair_s348d() {
+    let fconn = Connection::open(":memory:").unwrap();
+    let rconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE outer_parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE inner_parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, inner_id INTEGER REFERENCES inner_parent(id) ON DELETE NO ACTION)",
+        "CREATE TRIGGER outer_after_delete AFTER DELETE ON outer_parent BEGIN DELETE FROM inner_parent WHERE id = OLD.id; UPDATE child SET inner_id = NULL WHERE inner_id = OLD.id; END",
+        "INSERT INTO outer_parent VALUES(1)",
+        "INSERT INTO inner_parent VALUES(1)",
+        "INSERT INTO child VALUES(10, 1)",
+        "DELETE FROM outer_parent WHERE id = 1",
+    ] {
+        fconn.execute(sql).unwrap();
+        rconn.execute_batch(sql).unwrap();
+    }
+
+    let queries = [
+        "SELECT id FROM outer_parent ORDER BY id",
+        "SELECT id FROM inner_parent ORDER BY id",
+        "SELECT id, inner_id FROM child ORDER BY id",
+        "PRAGMA foreign_key_check",
+    ];
+    let mismatches = oracle_compare(&fconn, &rconn, &queries);
+    assert!(
+        mismatches.is_empty(),
+        "nested-trigger late repair mismatches:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn test_conformance_fk_no_action_cascade_then_outer_repair_s348e() {
+    let fconn = Connection::open(":memory:").unwrap();
+    let rconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE middle(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE)",
+        "CREATE TABLE leaf(id INTEGER PRIMARY KEY, middle_id INTEGER REFERENCES middle(id) ON DELETE NO ACTION)",
+        "CREATE TRIGGER parent_after_delete AFTER DELETE ON parent BEGIN UPDATE leaf SET middle_id = NULL WHERE middle_id = OLD.id; END",
+        "INSERT INTO parent VALUES(1)",
+        "INSERT INTO middle VALUES(1, 1)",
+        "INSERT INTO leaf VALUES(10, 1)",
+        "DELETE FROM parent WHERE id = 1",
+    ] {
+        fconn.execute(sql).unwrap();
+        rconn.execute_batch(sql).unwrap();
+    }
+
+    let queries = [
+        "SELECT id FROM parent ORDER BY id",
+        "SELECT id, parent_id FROM middle ORDER BY id",
+        "SELECT id, middle_id FROM leaf ORDER BY id",
+        "PRAGMA foreign_key_check",
+    ];
+    let mismatches = oracle_compare(&fconn, &rconn, &queries);
+    assert!(
+        mismatches.is_empty(),
+        "cascade followed by outer repair mismatches:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn test_conformance_fk_no_action_new_reference_from_cascade_rolls_back_s348f() {
+    let fconn = Connection::open(":memory:").unwrap();
+    let rconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE cascading_child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE)",
+        "CREATE TABLE late_reference(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE NO ACTION)",
+        "CREATE TRIGGER cascading_child_after_delete AFTER DELETE ON cascading_child BEGIN INSERT INTO late_reference VALUES(OLD.id, OLD.parent_id); END",
+        "INSERT INTO parent VALUES(1)",
+        "INSERT INTO cascading_child VALUES(10, 1)",
+    ] {
+        fconn.execute(sql).unwrap();
+        rconn.execute_batch(sql).unwrap();
+    }
+
+    assert!(fconn.execute("DELETE FROM parent WHERE id = 1").is_err());
+    assert!(
+        rconn
+            .execute_batch("DELETE FROM parent WHERE id = 1")
+            .is_err()
+    );
+
+    let queries = [
+        "SELECT id FROM parent ORDER BY id",
+        "SELECT id, parent_id FROM cascading_child ORDER BY id",
+        "SELECT id, parent_id FROM late_reference ORDER BY id",
+        "PRAGMA foreign_key_check",
+    ];
+    let mismatches = oracle_compare(&fconn, &rconn, &queries);
+    assert!(
+        mismatches.is_empty(),
+        "new NO ACTION reference rollback mismatches:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn test_conformance_fk_no_action_parent_reinserted_by_after_trigger_s348g() {
+    let fconn = Connection::open(":memory:").unwrap();
+    let rconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE NO ACTION)",
+        "CREATE TRIGGER parent_after_delete AFTER DELETE ON parent BEGIN INSERT INTO parent VALUES(OLD.id); END",
+        "INSERT INTO parent VALUES(1)",
+        "INSERT INTO child VALUES(10, 1)",
+        "DELETE FROM parent WHERE id = 1",
+    ] {
+        fconn.execute(sql).unwrap();
+        rconn.execute_batch(sql).unwrap();
+    }
+
+    let queries = [
+        "SELECT id FROM parent ORDER BY id",
+        "SELECT id, parent_id FROM child ORDER BY id",
+        "PRAGMA foreign_key_check",
+    ];
+    let mismatches = oracle_compare(&fconn, &rconn, &queries);
+    assert!(
+        mismatches.is_empty(),
+        "parent-reinsertion NO ACTION repair mismatches:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
 #[ignore = "INSTEAD OF trigger on view: INSERT INTO view not routed to trigger"]
 fn test_conformance_trigger_instead_of_on_view_s349() {
     let fconn = Connection::open(":memory:").unwrap();

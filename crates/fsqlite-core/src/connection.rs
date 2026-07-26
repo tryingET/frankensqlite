@@ -4591,6 +4591,14 @@ enum TriggerStatementOutcome {
 enum FkDeleteAction {
     /// No child rows reference this parent — deletion is allowed.
     Allow,
+    /// A NO ACTION relationship revalidated after parent AFTER DELETE triggers.
+    NoActionCheck {
+        parent_table: String,
+        parent_columns: Vec<String>,
+        child_table: String,
+        child_columns: Vec<String>,
+        parent_values: Vec<SqliteValue>,
+    },
     /// Child rows exist and ON DELETE CASCADE is specified.
     Cascade {
         child_table: String,
@@ -4603,6 +4611,21 @@ enum FkDeleteAction {
         child_columns: Vec<String>,
         parent_values: Vec<SqliteValue>,
     },
+}
+
+struct StatementTreeDepthGuard<'a> {
+    depth: &'a Cell<usize>,
+    pending_no_action_checks: &'a RefCell<Vec<FkDeleteAction>>,
+    outermost: bool,
+}
+
+impl Drop for StatementTreeDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.depth.get().saturating_sub(1));
+        if self.outermost {
+            self.pending_no_action_checks.borrow_mut().clear();
+        }
+    }
 }
 
 /// Describes the action to take when a FK-referenced parent row is updated.
@@ -5969,6 +5992,10 @@ pub struct Connection {
     /// statement can protect all nested trigger/FK work without per-substatement
     /// savepoint churn.
     internal_statement_savepoint_depth: Cell<usize>,
+    /// Nesting depth across one top-level statement and all trigger/FK substatements.
+    statement_tree_depth: Cell<usize>,
+    /// NO ACTION parent keys revalidated after the complete top-level statement tree.
+    pending_no_action_delete_checks: RefCell<Vec<FkDeleteAction>>,
     /// Whether the current transaction was started implicitly by SAVEPOINT
     /// (as opposed to an explicit BEGIN).  Used by RELEASE to decide whether
     /// to auto-commit when the last savepoint is released.
@@ -6407,6 +6434,8 @@ impl Connection {
             total_changes: Cell::new(0),
             last_table_program_error_state: RefCell::new(None),
             internal_statement_savepoint_depth: Cell::new(0),
+            statement_tree_depth: Cell::new(0),
+            pending_no_action_delete_checks: RefCell::new(Vec::new()),
             implicit_txn: Cell::new(false),
             concurrent_txn: Cell::new(false),
             concurrent_mode_default: RefCell::new(true),
@@ -6654,6 +6683,8 @@ impl Connection {
             total_changes: Cell::new(0),
             last_table_program_error_state: RefCell::new(None),
             internal_statement_savepoint_depth: Cell::new(0),
+            statement_tree_depth: Cell::new(0),
+            pending_no_action_delete_checks: RefCell::new(Vec::new()),
             implicit_txn: Cell::new(false),
             concurrent_txn: Cell::new(false),
             concurrent_mode_default: RefCell::new(true),
@@ -14340,6 +14371,18 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         precompiled: Option<&VdbeProgram>,
     ) -> Result<Vec<Row>> {
+        let prior_statement_tree_depth = self.statement_tree_depth.get();
+        let is_outermost_statement = prior_statement_tree_depth == 0;
+        if is_outermost_statement {
+            self.pending_no_action_delete_checks.borrow_mut().clear();
+        }
+        self.statement_tree_depth
+            .set(prior_statement_tree_depth.saturating_add(1));
+        let _statement_tree_guard = StatementTreeDepthGuard {
+            depth: &self.statement_tree_depth,
+            pending_no_action_checks: &self.pending_no_action_delete_checks,
+            outermost: is_outermost_statement,
+        };
         let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::CoreConnection);
         self.clear_table_program_error_state();
         self.sync_change_tracking_context();
@@ -14560,17 +14603,26 @@ impl Connection {
         let rollback_on_constraint_violation =
             statement_rolls_back_transaction_on_constraint(statement.as_ref());
         let execute_body_start = hot_path_profile_enabled().then(Instant::now);
+        let execute_and_validate_statement_tree = || {
+            let rows = self.execute_statement_dispatch_impl(
+                &op_cx,
+                statement.as_ref(),
+                params,
+                precompiled,
+            )?;
+            if is_outermost_statement {
+                self.validate_pending_no_action_delete_checks()?;
+            }
+            Ok(rows)
+        };
         let result = if use_statement_savepoint {
-            self.with_internal_statement_savepoint_and_cx(&op_cx, statement_kind, || {
-                self.execute_statement_dispatch_impl(
-                    &op_cx,
-                    statement.as_ref(),
-                    params,
-                    precompiled,
-                )
-            })
+            self.with_internal_statement_savepoint_and_cx(
+                &op_cx,
+                statement_kind,
+                execute_and_validate_statement_tree,
+            )
         } else {
-            self.execute_statement_dispatch_impl(&op_cx, statement.as_ref(), params, precompiled)
+            execute_and_validate_statement_tree()
         };
         record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
         let result = match result {
@@ -15632,7 +15684,12 @@ impl Connection {
                     return Ok(Vec::new());
                 }
 
-                // FK enforcement on DELETE: check/cascade for each row.
+                // FK enforcement on DELETE: collect/check actions for each row.
+                // RESTRICT remains an immediate error. CASCADE and SET NULL run
+                // before the parent delete as before. Every affected NO ACTION
+                // relationship is queued for validation after the complete
+                // top-level statement tree, including nested trigger/cascade DML.
+                //
                 // Use `fk_cascade_propagation_enabled` (not `fk_enforcement_enabled`)
                 // so that multi-level cascades propagate through intermediate
                 // tables (e.g., grandparent -> parent -> child).
@@ -15644,8 +15701,14 @@ impl Connection {
                     };
                     for row_values in &rows_to_check {
                         let fk_actions = self.check_fk_on_delete(table_name, row_values)?;
-                        for action in &fk_actions {
-                            self.execute_fk_delete_action(action)?;
+                        for action in fk_actions {
+                            if matches!(&action, FkDeleteAction::NoActionCheck { .. }) {
+                                self.pending_no_action_delete_checks
+                                    .borrow_mut()
+                                    .push(action);
+                            } else {
+                                self.execute_fk_delete_action(&action)?;
+                            }
                         }
                     }
                 }
@@ -27366,7 +27429,22 @@ impl Connection {
                 continue;
             }
 
-            // Check if any child rows reference this parent row.
+            // NO ACTION is a statement-end check, not a pre-delete existence
+            // test. Queue every affected parent key so nested CASCADE/trigger
+            // work cannot introduce an orphan after an initially empty probe.
+            if matches!(fk.on_delete, FkActionType::NoAction) {
+                result_actions.push(FkDeleteAction::NoActionCheck {
+                    parent_table: table_name.to_owned(),
+                    parent_columns: parent_key_cols.to_vec(),
+                    child_table: child_table.clone(),
+                    child_columns: child_col_names.clone(),
+                    parent_values,
+                });
+                continue;
+            }
+
+            // Other actions are required only when a child currently refers
+            // to this parent row.
             let where_parts: Vec<String> = child_col_names
                 .iter()
                 .enumerate()
@@ -27380,24 +27458,26 @@ impl Connection {
             // bd-issue59: Use fk_validation_query for consistent FK checking.
             let rows = self.fk_validation_query(&sql, &parent_values)?;
             if !rows.is_empty() {
-                // Children exist — action depends on ON DELETE clause.
                 match fk.on_delete {
                     FkActionType::Cascade => {
                         result_actions.push(FkDeleteAction::Cascade {
                             child_table: child_table.clone(),
                             child_columns: child_col_names.clone(),
-                            parent_values: parent_values.clone(),
+                            parent_values,
                         });
                     }
                     FkActionType::SetNull => {
                         result_actions.push(FkDeleteAction::SetNull {
                             child_table: child_table.clone(),
                             child_columns: child_col_names.clone(),
-                            parent_values: parent_values.clone(),
+                            parent_values,
                         });
                     }
-                    FkActionType::NoAction | FkActionType::Restrict | FkActionType::SetDefault => {
+                    FkActionType::Restrict | FkActionType::SetDefault => {
                         return Err(FrankenError::ForeignKeyViolation);
+                    }
+                    FkActionType::NoAction => {
+                        unreachable!("NO ACTION delete checks are queued before child probing")
                     }
                 }
             }
@@ -27405,10 +27485,62 @@ impl Connection {
         Ok(result_actions)
     }
 
-    /// Execute FK cascade/set-null actions for a DELETE operation.
+    /// Revalidate all NO ACTION parent keys after the top-level statement tree.
+    fn validate_pending_no_action_delete_checks(&self) -> Result<()> {
+        let checks = std::mem::take(&mut *self.pending_no_action_delete_checks.borrow_mut());
+        for action in &checks {
+            self.execute_fk_delete_action(action)?;
+        }
+        Ok(())
+    }
+
+    /// Execute one FK action or statement-end NO ACTION check.
     fn execute_fk_delete_action(&self, action: &FkDeleteAction) -> Result<()> {
         match action {
             FkDeleteAction::Allow => Ok(()),
+            FkDeleteAction::NoActionCheck {
+                parent_table,
+                parent_columns,
+                child_table,
+                child_columns,
+                parent_values,
+            } => {
+                let parent_where: Vec<String> = parent_columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| format!("{} = ?{}", quote_identifier(col), i + 1))
+                    .collect();
+                let parent_sql = format!(
+                    "SELECT 1 FROM {} WHERE {} LIMIT 1",
+                    quote_identifier(parent_table),
+                    parent_where.join(" AND ")
+                );
+                if !self
+                    .fk_validation_query(&parent_sql, parent_values)?
+                    .is_empty()
+                {
+                    return Ok(());
+                }
+
+                let child_where: Vec<String> = child_columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| format!("{} = ?{}", quote_identifier(col), i + 1))
+                    .collect();
+                let child_sql = format!(
+                    "SELECT 1 FROM {} WHERE {} LIMIT 1",
+                    quote_identifier(child_table),
+                    child_where.join(" AND ")
+                );
+                if self
+                    .fk_validation_query(&child_sql, parent_values)?
+                    .is_empty()
+                {
+                    Ok(())
+                } else {
+                    Err(FrankenError::ForeignKeyViolation)
+                }
+            }
             FkDeleteAction::Cascade {
                 child_table,
                 child_columns,
