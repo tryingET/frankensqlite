@@ -4552,9 +4552,13 @@ fn trigger_event_matches(
 
 /// Evaluate a trigger WHEN clause against the current OLD/NEW frame.
 ///
-/// Unsupported expression shapes still default to firing so trigger behavior
-/// remains conservative until the evaluator covers the full trigger surface.
-fn trigger_when_matches(when_clause: Option<&Expr>, frame: Option<&TriggerFrame>) -> Result<bool> {
+/// Subqueries must be evaluated against the current connection. Unsupported or invalid
+/// expressions fail the statement instead of conservatively firing the trigger body.
+fn trigger_when_matches(
+    connection: &Connection,
+    when_clause: Option<&Expr>,
+    frame: Option<&TriggerFrame>,
+) -> Result<bool> {
     let Some(expr) = when_clause else {
         return Ok(true);
     };
@@ -4564,11 +4568,8 @@ fn trigger_when_matches(when_clause: Option<&Expr>, frame: Option<&TriggerFrame>
     }
     let row: [SqliteValue; 0] = [];
     let col_map: [(String, String, bool); 0] = [];
-    match eval_join_expr(&bound_expr, &row, &col_map) {
-        Ok(value) => Ok(is_sqlite_truthy(&value)),
-        Err(FrankenError::NotImplemented(_)) => Ok(true),
-        Err(error) => Err(error),
-    }
+    let value = connection.eval_expr_with_subqueries(&bound_expr, &row, &col_map, None)?;
+    Ok(is_sqlite_truthy(&value))
 }
 
 /// For `UPDATE OF col1, col2` triggers, ensure at least one listed column
@@ -27798,7 +27799,7 @@ impl Connection {
             frame.trigger_name.clone_from(&trigger.name);
             let _frame_guard = self.push_trigger_frame(frame.clone());
             // Evaluate the bound WHEN predicate against the current OLD/NEW frame.
-            if !trigger_when_matches(trigger.when_clause.as_ref(), Some(&frame))? {
+            if !trigger_when_matches(self, trigger.when_clause.as_ref(), Some(&frame))? {
                 continue;
             }
 
@@ -27867,7 +27868,7 @@ impl Connection {
             let mut frame = base_frame.clone();
             frame.trigger_name.clone_from(&trigger.name);
             let _frame_guard = self.push_trigger_frame(frame.clone());
-            if !trigger_when_matches(trigger.when_clause.as_ref(), Some(&frame))? {
+            if !trigger_when_matches(self, trigger.when_clause.as_ref(), Some(&frame))? {
                 continue;
             }
 
@@ -72512,20 +72513,76 @@ mod tests {
     }
 
     #[test]
-    fn test_trigger_when_notimplemented_expression_remains_conservative() {
+    fn test_trigger_when_exists_subquery_observes_current_connection_state() {
         let conn = Connection::open(":memory:").unwrap();
         conn.execute("CREATE TABLE t (id INTEGER);").unwrap();
+        conn.execute("CREATE TABLE guard (id INTEGER);").unwrap();
         conn.execute("CREATE TABLE log (msg TEXT);").unwrap();
         conn.execute(
-            "CREATE TRIGGER trg_exists_when AFTER INSERT ON t WHEN EXISTS(SELECT 1) BEGIN INSERT INTO log VALUES ('fired'); END;",
+            "CREATE TRIGGER trg_exists_when AFTER INSERT ON t WHEN EXISTS(SELECT 1 FROM guard) BEGIN INSERT INTO log VALUES ('fired'); END;",
         )
         .unwrap();
 
         conn.execute("INSERT INTO t VALUES (1);").unwrap();
+        assert!(conn.query("SELECT msg FROM log;").unwrap().is_empty());
 
+        conn.execute("INSERT INTO guard VALUES (1);").unwrap();
+        conn.execute("INSERT INTO t VALUES (2);").unwrap();
         let rows = conn.query("SELECT msg FROM log;").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].values()[0], SqliteValue::Text("fired".into()));
+    }
+
+    #[test]
+    fn test_trigger_when_correlated_exists_binds_new_frame_value() {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER);").unwrap();
+        conn.execute("CREATE TABLE guard (id INTEGER);").unwrap();
+        conn.execute("CREATE TABLE log (id INTEGER);").unwrap();
+        conn.execute("INSERT INTO guard VALUES (2);").unwrap();
+        conn.execute(
+            "CREATE TRIGGER trg_correlated_exists AFTER INSERT ON t WHEN EXISTS(SELECT 1 FROM guard WHERE guard.id = NEW.id) BEGIN INSERT INTO log VALUES (NEW.id); END;",
+        )
+        .unwrap();
+
+        conn.execute("INSERT INTO t VALUES (1);").unwrap();
+        conn.execute("INSERT INTO t VALUES (2);").unwrap();
+        let rows = conn.query("SELECT id FROM log;").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values()[0], SqliteValue::Integer(2));
+    }
+
+    #[test]
+    fn test_trigger_when_correlated_not_exists_binds_old_frame_value() {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        conn.execute("CREATE TABLE operations (id INTEGER PRIMARY KEY, task_id INTEGER);")
+            .unwrap();
+        conn.execute("CREATE TABLE log (operation_id INTEGER);")
+            .unwrap();
+        conn.execute("INSERT INTO tasks VALUES (7);").unwrap();
+        conn.execute("INSERT INTO operations VALUES (1, 7);")
+            .unwrap();
+        conn.execute(
+            "CREATE TRIGGER trg_parent_absent AFTER UPDATE OF task_id ON operations WHEN NOT EXISTS(SELECT 1 FROM tasks WHERE tasks.id = OLD.task_id) BEGIN INSERT INTO log VALUES (OLD.id); END;",
+        )
+        .unwrap();
+
+        conn.execute("UPDATE operations SET task_id = task_id WHERE id = 1;")
+            .unwrap();
+        assert!(
+            conn.query("SELECT operation_id FROM log;")
+                .unwrap()
+                .is_empty()
+        );
+
+        conn.execute("DELETE FROM tasks WHERE id = 7;").unwrap();
+        conn.execute("UPDATE operations SET task_id = NULL WHERE id = 1;")
+            .unwrap();
+        let rows = conn.query("SELECT operation_id FROM log;").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values()[0], SqliteValue::Integer(1));
     }
 
     #[test]
