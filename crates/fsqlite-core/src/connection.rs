@@ -57336,22 +57336,17 @@ fn expand_trigger_pseudo_table_star(
         .collect::<Option<Vec<_>>>()
 }
 
-fn select_statement_has_visible_source_named(select: &SelectStatement, source_name: &str) -> bool {
-    select_core_has_visible_source_named(&select.body.select, source_name)
+fn select_statement_has_visible_source(select: &SelectStatement) -> bool {
+    select_core_has_visible_source(&select.body.select)
         || select
             .body
             .compounds
             .iter()
-            .any(|(_, core)| select_core_has_visible_source_named(core, source_name))
+            .any(|(_, core)| select_core_has_visible_source(core))
 }
 
-fn select_core_has_visible_source_named(core: &SelectCore, source_name: &str) -> bool {
-    match core {
-        SelectCore::Select { from, .. } => from.as_ref().is_some_and(|from_clause| {
-            from_clause_has_visible_source_named(from_clause, source_name)
-        }),
-        SelectCore::Values(_) => false,
-    }
+fn select_core_has_visible_source(core: &SelectCore) -> bool {
+    matches!(core, SelectCore::Select { from: Some(_), .. })
 }
 
 fn from_clause_has_visible_source_named(
@@ -57391,8 +57386,10 @@ fn bind_trigger_columns_in_select_statement(select: &mut SelectStatement, frame:
         }
     }
 
-    let trigger_table_name_shadowed =
-        select_statement_has_visible_source_named(select, &frame.table_name);
+    // Within a SELECT that has a FROM source, bare and source-qualified
+    // columns belong to SQL name resolution. Trigger pseudo-columns must be
+    // explicit OLD./NEW. references.
+    let trigger_table_name_shadowed = select_statement_has_visible_source(select);
 
     bind_trigger_columns_in_select_core(&mut select.body.select, frame);
     for (_, core) in &mut select.body.compounds {
@@ -57431,9 +57428,7 @@ fn bind_trigger_columns_in_select_core(core: &mut SelectCore, frame: &TriggerFra
             windows,
             ..
         } => {
-            let trigger_table_name_shadowed = from.as_ref().is_some_and(|from_clause| {
-                from_clause_has_visible_source_named(from_clause, &frame.table_name)
-            });
+            let trigger_table_name_shadowed = from.is_some();
             bind_trigger_columns_in_result_columns(
                 columns,
                 frame,
@@ -57611,6 +57606,12 @@ fn bind_trigger_columns_in_expr_inner(
             if trigger_table_name_shadowed
                 && table_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(&frame.table_name))
             {
+                return;
+            }
+            // A subquery source with the trigger table's visible name owns
+            // its bare columns too. Only explicit OLD./NEW. references may
+            // escape that SQL name-resolution shadowing boundary.
+            if trigger_table_name_shadowed && table_prefix.is_none() {
                 return;
             }
             let column_name = col_ref.column.clone();
@@ -72663,6 +72664,63 @@ mod tests {
         let rows = conn.query("SELECT msg FROM log;").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].values()[0], SqliteValue::Text("fired".into()));
+    }
+
+    #[test]
+    fn test_trigger_when_exists_sees_explicit_committed_delete_before_same_id_insert() {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT);")
+            .unwrap();
+        conn.execute(
+            "CREATE TRIGGER tasks_bi_no_replace BEFORE INSERT ON tasks WHEN EXISTS(SELECT 1 FROM tasks WHERE id = NEW.id) BEGIN SELECT RAISE(ABORT, 'DUPLICATE_TASK_ID'); END;",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO tasks VALUES (1, 'first');")
+            .unwrap();
+        conn.execute("INSERT INTO tasks VALUES (2, 'unrelated');")
+            .unwrap();
+
+        let replacement_error = conn
+            .execute("INSERT OR REPLACE INTO tasks VALUES (1, 'replacement');")
+            .expect_err("real conflict replacement must remain refused");
+        assert!(replacement_error.to_string().contains("DUPLICATE_TASK_ID"));
+
+        conn.execute("BEGIN IMMEDIATE;").unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = 1;").unwrap();
+        conn.execute("COMMIT;").unwrap();
+
+        // Do not insert a SELECT/read boundary here: the next trigger-WHEN
+        // subquery itself must observe the committed deletion.
+        conn.execute("INSERT INTO tasks VALUES (1, 'new generation');")
+            .expect("ordinary same-ID insert after committed delete");
+        let rows = conn
+            .query("SELECT id, title FROM tasks ORDER BY id;")
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].values()[0], SqliteValue::Integer(1));
+        assert_eq!(
+            rows[0].values()[1],
+            SqliteValue::Text("new generation".into())
+        );
+        assert_eq!(rows[1].values()[0], SqliteValue::Integer(2));
+    }
+
+    #[test]
+    fn test_trigger_when_subquery_alias_owns_bare_columns() {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute("CREATE TABLE tasks_alias (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        conn.execute(
+            "CREATE TRIGGER tasks_alias_bi BEFORE INSERT ON tasks_alias WHEN EXISTS(SELECT 1 FROM tasks_alias AS candidate WHERE id = NEW.id) BEGIN SELECT RAISE(ABORT, 'DUPLICATE_ALIAS_ID'); END;",
+        )
+        .unwrap();
+
+        conn.execute("INSERT INTO tasks_alias VALUES (1);").unwrap();
+        conn.execute("INSERT INTO tasks_alias VALUES (2);").unwrap();
+        let error = conn
+            .execute("INSERT OR REPLACE INTO tasks_alias VALUES (2);")
+            .expect_err("aliased source must still detect a real duplicate");
+        assert!(error.to_string().contains("DUPLICATE_ALIAS_ID"));
     }
 
     #[test]
