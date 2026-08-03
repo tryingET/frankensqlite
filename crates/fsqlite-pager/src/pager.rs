@@ -12775,9 +12775,18 @@ where
             match (disposition, effective_expected_identity) {
                 (ReadWriteOpenDisposition::ReservedEmpty, Some(expected_identity)) => vfs
                     .open_reserved_with_expected_identity(cx, &db_path, flags, expected_identity)?,
-                (_, Some(expected_identity)) => {
-                    vfs.open_with_expected_identity(cx, &db_path, flags, expected_identity)?
-                }
+                (_, Some(namespace_identity)) => vfs
+                    .open_with_expected_identity(cx, &db_path, flags, namespace_identity)
+                    .map_err(|error| match error {
+                        // The caller-supplied expectation was already checked
+                        // on `expected_main_open`. A mismatch here is against
+                        // the live namespace record, not a physical caller
+                        // expectation, so preserve the namespace error class.
+                        FrankenError::ExpectedIdentityMismatch { .. } => FrankenError::CannotOpen {
+                            path: db_path.clone(),
+                        },
+                        other => other,
+                    })?,
                 (ReadWriteOpenDisposition::ReservedEmpty, None) => {
                     return Err(FrankenError::CannotOpen { path: db_path });
                 }
@@ -13423,9 +13432,9 @@ where
             };
             match initial_open {
                 Ok(opened) => opened,
-                Err(FrankenError::CannotOpen { .. })
-                    if expected_identity.is_none() && namespace_expected_identity.is_some() =>
-                {
+                Err(
+                    FrankenError::CannotOpen { .. } | FrankenError::ExpectedIdentityMismatch { .. },
+                ) if expected_identity.is_none() && namespace_expected_identity.is_some() => {
                     // bd-g5rdj: namespace sidecars are machine-local runtime
                     // state and are routinely copied alongside the database.
                     // A valid record from the source inode must not make the
@@ -13443,7 +13452,15 @@ where
                     replace_quiescent_namespace_record =
                         replacement_pending.has_quiescent_record_bytes()?;
                     let opened = if let Some(identity) = replacement_expected {
-                        vfs.open_with_expected_identity(cx, &db_path, flags, identity)?
+                        vfs.open_with_expected_identity(cx, &db_path, flags, identity)
+                            .map_err(|error| match error {
+                                FrankenError::ExpectedIdentityMismatch { .. } => {
+                                    FrankenError::CannotOpen {
+                                        path: db_path.clone(),
+                                    }
+                                }
+                                other => other,
+                            })?
                     } else {
                         vfs.open(cx, Some(&db_path), flags)?
                     };
