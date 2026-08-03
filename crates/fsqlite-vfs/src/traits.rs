@@ -567,7 +567,7 @@ pub trait Vfs: Send + Sync {
         existing_flags.remove(VfsOpenFlags::CREATE | VfsOpenFlags::EXCLUSIVE);
         let (file, actual_flags) = self.open(cx, Some(path), existing_flags)?;
         if file.file_identity()? != Some(expected_identity) {
-            return Err(fsqlite_error::FrankenError::CannotOpen {
+            return Err(fsqlite_error::FrankenError::ExpectedIdentityMismatch {
                 path: path.to_owned(),
             });
         }

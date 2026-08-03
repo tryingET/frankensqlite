@@ -12705,6 +12705,23 @@ where
         }
         let path_maintenance_gate = maintenance_gate_for_backend(&*vfs, &db_path);
         let path_maintenance_lease = path_maintenance_gate.enter_open()?;
+        let mut flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+        if disposition == ReadWriteOpenDisposition::CreateIfMissing {
+            flags |= VfsOpenFlags::CREATE;
+        }
+
+        // After prior path finalization is settled and this open owns the
+        // maintenance admission, compare the caller's expectation against the
+        // exact main handle that the pager will retain. A physical mismatch
+        // therefore returns before namespace records, database sidecars,
+        // inspection, or recovery. Existing-only flags never include CREATE.
+        let expected_main_open = if disposition == ReadWriteOpenDisposition::ExistingOnly {
+            expected_identity
+                .map(|identity| vfs.open_with_expected_identity(cx, &db_path, flags, identity))
+                .transpose()?
+        } else {
+            None
+        };
         #[cfg(all(feature = "native", any(unix, windows)))]
         let (pending_namespace, replace_quiescent_namespace_record) = if vfs.is_memory() {
             (None, false)
@@ -12744,27 +12761,28 @@ where
         };
         #[cfg(not(all(feature = "native", any(unix, windows))))]
         let effective_expected_identity = expected_identity;
-        let mut flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
-        if disposition == ReadWriteOpenDisposition::CreateIfMissing {
-            flags |= VfsOpenFlags::CREATE;
-        }
         #[cfg(all(feature = "native", any(unix, windows)))]
         if replace_quiescent_namespace_record {
             // A stale nonempty namespace record must never turn a missing
             // main database into a silently created empty replacement.
             flags.remove(VfsOpenFlags::CREATE);
         }
-        let (db_file, _actual_flags) = match (disposition, effective_expected_identity) {
-            (ReadWriteOpenDisposition::ReservedEmpty, Some(expected_identity)) => {
-                vfs.open_reserved_with_expected_identity(cx, &db_path, flags, expected_identity)?
+        let (db_file, _actual_flags) = if let Some(opened) = expected_main_open {
+            // The physical handle compared above is the handle retained below;
+            // no pathname reopen can select a different main generation.
+            opened
+        } else {
+            match (disposition, effective_expected_identity) {
+                (ReadWriteOpenDisposition::ReservedEmpty, Some(expected_identity)) => vfs
+                    .open_reserved_with_expected_identity(cx, &db_path, flags, expected_identity)?,
+                (_, Some(expected_identity)) => {
+                    vfs.open_with_expected_identity(cx, &db_path, flags, expected_identity)?
+                }
+                (ReadWriteOpenDisposition::ReservedEmpty, None) => {
+                    return Err(FrankenError::CannotOpen { path: db_path });
+                }
+                (_, None) => vfs.open(cx, Some(&db_path), flags)?,
             }
-            (_, Some(expected_identity)) => {
-                vfs.open_with_expected_identity(cx, &db_path, flags, expected_identity)?
-            }
-            (ReadWriteOpenDisposition::ReservedEmpty, None) => {
-                return Err(FrankenError::CannotOpen { path: db_path });
-            }
-            (_, None) => vfs.open(cx, Some(&db_path), flags)?,
         };
         if let Some(identity) = db_file.file_identity()? {
             settle_process_root_finalizations_for_identity(identity).await?;
@@ -20495,6 +20513,8 @@ mod tests {
     use fsqlite_types::PageSize;
     use fsqlite_types::flags::{AccessFlags, SyncFlags, VfsOpenFlags};
     use fsqlite_types::{BTreePageHeader, DatabaseHeader};
+    #[cfg(all(feature = "native", windows))]
+    use fsqlite_vfs::WindowsVfs;
     use fsqlite_vfs::{MemoryFile, MemoryVfs, Vfs, VfsFile};
     #[cfg(all(feature = "native", unix))]
     use fsqlite_vfs::{NamespaceOpenIntent, PendingNamespaceOpen, UnixVfs};
@@ -20530,6 +20550,48 @@ mod tests {
                 .is_err()
             {
                 // Another test already installed a global subscriber.
+            }
+        });
+    }
+
+    #[cfg(all(feature = "native", windows))]
+    #[test]
+    fn windows_expected_identity_open_checks_maintenance_before_lock_sidecars() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let dir = tempfile::tempdir().expect("create Windows maintenance test directory");
+            let database_path = dir.path().join("maintenance-ordered.db");
+            std::fs::write(&database_path, b"identity probe").expect("create existing main file");
+            let stable_path =
+                std::fs::canonicalize(&database_path).expect("resolve existing main path");
+            let expected_identity = FileIdentity::from_file(
+                &std::fs::File::open(&database_path).expect("open identity probe"),
+            )
+            .expect("read physical identity")
+            .expect("Windows main file has a stable identity");
+
+            let maintenance_gate = maintenance_gate_for_path(&stable_path);
+            let _maintenance_lease = maintenance_gate
+                .enter_exclusive_maintenance()
+                .expect("hold exclusive maintenance before open");
+            let result = SimplePager::open_existing_with_cx_and_page_buffer_max(
+                &cx,
+                WindowsVfs::new(),
+                &database_path,
+                PageSize::DEFAULT,
+                Some(expected_identity),
+                None,
+            )
+            .await;
+
+            assert!(matches!(result, Err(FrankenError::Busy)));
+            for suffix in ["-lock-shared", "-lock-reserved", "-lock-pending"] {
+                let mut sidecar = database_path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                assert!(
+                    !PathBuf::from(sidecar).exists(),
+                    "maintenance refusal must precede Windows lock-sidecar creation: {suffix}"
+                );
             }
         });
     }

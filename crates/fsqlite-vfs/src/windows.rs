@@ -1239,14 +1239,20 @@ impl Vfs for WindowsVfs {
     ) -> Result<(Self::File, VfsOpenFlags)> {
         checkpoint_or_abort(cx)?;
         let resolved = resolve_path(path)?;
+        let mut existing_flags = flags;
+        existing_flags.remove(VfsOpenFlags::CREATE | VfsOpenFlags::EXCLUSIVE);
 
-        // Query through a read-only handle before `open` reaches
-        // `WindowsOsLockFiles::open`, which creates the advisory sidecars.
-        // Our share mode deliberately omits FILE_SHARE_DELETE, so retaining
-        // this guard also prevents a pathname replacement between the
-        // preflight and the final read-write handle verification.
+        // Open the final main-database handle directly. Its Windows share mode
+        // omits FILE_SHARE_DELETE, so the pathname cannot be replaced while
+        // the physical identity is compared and advisory sidecars are created.
+        // This exact compared handle is installed in the returned WindowsFile;
+        // there is no validation probe followed by a pathname reopen.
         let mut options = windows_open_options();
-        let identity_guard = options.read(true).open(&resolved).map_err(|err| {
+        options.read(true);
+        if existing_flags.contains(VfsOpenFlags::READWRITE) {
+            options.write(true);
+        }
+        let file = options.open(&resolved).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 FrankenError::CannotOpen {
                     path: resolved.clone(),
@@ -1255,18 +1261,34 @@ impl Vfs for WindowsVfs {
                 FrankenError::Io(err)
             }
         })?;
-        if FileIdentity::from_file(&identity_guard)? != Some(expected_identity) {
-            return Err(FrankenError::CannotOpen { path: resolved });
+        if FileIdentity::from_file(&file)? != Some(expected_identity) {
+            return Err(FrankenError::ExpectedIdentityMismatch { path: resolved });
         }
 
-        let mut existing_flags = flags;
-        existing_flags.remove(VfsOpenFlags::CREATE | VfsOpenFlags::EXCLUSIVE);
-        let (file, actual_flags) = self.open(cx, Some(&resolved), existing_flags)?;
-        if file.file_identity()? != Some(expected_identity) {
-            return Err(FrankenError::CannotOpen { path: resolved });
-        }
-        drop(identity_guard);
-        Ok((file, actual_flags))
+        // Only an accepted physical identity may create advisory-lock
+        // sidecars. The returned file below is the handle compared above.
+        let os_locks = WindowsOsLockFiles::open(&resolved)?;
+        let owner_id = next_owner_id();
+        let shm_path = sqlite_shm_path(&resolved);
+        let delete_on_close = existing_flags.contains(VfsOpenFlags::DELETEONCLOSE);
+        Ok((
+            WindowsFile {
+                path: resolved,
+                file: Some(file),
+                os_locks: Some(os_locks),
+                stock_main_locks: None,
+                #[cfg(test)]
+                fail_next_stock_main_clone: false,
+                external_shared_snapshot_prior_level: None,
+                external_maintenance_locks: None,
+                owner_id,
+                lock_level: LockLevel::None,
+                delete_on_close,
+                shm_path,
+                shm_state: None,
+            },
+            existing_flags,
+        ))
     }
 
     fn open_reserved_with_expected_identity(
@@ -3089,7 +3111,10 @@ mod tests {
             )
             .expect_err("wrong expected identity must refuse the open");
 
-        assert!(matches!(error, FrankenError::CannotOpen { .. }));
+        assert!(matches!(
+            error,
+            FrankenError::ExpectedIdentityMismatch { .. }
+        ));
         assert_eq!(fs::read(&path).unwrap(), main_before);
         assert_eq!(fs::read(&journal_path).unwrap(), journal_before);
         assert_eq!(fs::read(&wal_path).unwrap(), wal_before);

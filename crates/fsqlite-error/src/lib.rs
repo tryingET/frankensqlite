@@ -244,6 +244,13 @@ pub enum FrankenError {
     #[error("unable to open database file: '{path}'")]
     CannotOpen { path: PathBuf },
 
+    /// The retained main-database handle does not match the caller's expected identity.
+    ///
+    /// This variant is reserved for the physical handle comparison. Namespace
+    /// generation conflicts remain distinct open failures.
+    #[error("database file identity does not match the expected generation: '{path}'")]
+    ExpectedIdentityMismatch { path: PathBuf },
+
     // === Internal Errors ===
     /// Internal logic error (should never happen).
     #[error("internal error: {0}")]
@@ -401,7 +408,9 @@ impl FrankenError {
     #[allow(clippy::match_same_arms)]
     pub const fn error_code(&self) -> ErrorCode {
         match self {
-            Self::DatabaseNotFound { .. } | Self::CannotOpen { .. } => ErrorCode::CantOpen,
+            Self::DatabaseNotFound { .. }
+            | Self::CannotOpen { .. }
+            | Self::ExpectedIdentityMismatch { .. } => ErrorCode::CantOpen,
             Self::DatabaseLocked { .. } | Self::MultiProcessContractViolation { .. } => {
                 ErrorCode::Busy
             }
@@ -486,6 +495,7 @@ impl FrankenError {
                 | Self::TypeMismatch { .. }
                 | Self::PageBufferCapacityExhausted { .. }
                 | Self::CannotOpen { .. }
+                | Self::ExpectedIdentityMismatch { .. }
         )
     }
 
@@ -493,6 +503,9 @@ impl FrankenError {
     pub const fn suggestion(&self) -> Option<&'static str> {
         match self {
             Self::DatabaseNotFound { .. } => Some("Check the file path or create a new database"),
+            Self::ExpectedIdentityMismatch { .. } => {
+                Some("Re-inspect the database path and retry with its current file identity")
+            }
             Self::DatabaseLocked { .. } => {
                 Some("Close other connections or wait for the lock to be released")
             }
@@ -1079,6 +1092,14 @@ mod tests {
             err.to_string(),
             "unable to open database file: '/readonly/test.db'"
         );
+
+        let err = FrankenError::ExpectedIdentityMismatch {
+            path: PathBuf::from("/replaced/test.db"),
+        };
+        assert_eq!(
+            err.to_string(),
+            "database file identity does not match the expected generation: '/replaced/test.db'"
+        );
     }
 
     #[test]
@@ -1309,6 +1330,13 @@ mod tests {
             .error_code(),
             ErrorCode::CantOpen
         );
+        assert_eq!(
+            FrankenError::ExpectedIdentityMismatch {
+                path: PathBuf::new()
+            }
+            .error_code(),
+            ErrorCode::CantOpen
+        );
 
         // Internal/misc errors
         assert_eq!(
@@ -1383,6 +1411,12 @@ mod tests {
         );
         assert!(
             FrankenError::CannotOpen {
+                path: PathBuf::new()
+            }
+            .is_user_recoverable()
+        );
+        assert!(
+            FrankenError::ExpectedIdentityMismatch {
                 path: PathBuf::new()
             }
             .is_user_recoverable()

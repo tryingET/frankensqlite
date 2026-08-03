@@ -755,7 +755,7 @@ mod tests {
 
     #[cfg(all(feature = "native", unix))]
     #[test]
-    fn expected_identity_refuses_swapped_hot_journal_without_mutation() {
+    fn schema_only_expected_identity_refuses_before_namespace_or_hot_journal_mutation() {
         asupersync::test_utils::run_test(|| async {
             use fsqlite_pager::{JournalHeader, JournalPageRecord};
             use std::fs::File;
@@ -764,6 +764,8 @@ mod tests {
             let database_path = dir.path().join("identity-bound.db");
             let displaced_path = dir.path().join("identity-bound.leased.db");
             let journal_path = dir.path().join("identity-bound.db-journal");
+            let namespace_gate_path = dir.path().join("identity-bound.db-fsqlite-ns-gate");
+            let namespace_use_path = dir.path().join("identity-bound.db-fsqlite-ns-use");
 
             {
                 let leased_seed = rusqlite::Connection::open(&database_path)
@@ -841,14 +843,19 @@ mod tests {
             let database_before =
                 std::fs::read(&database_path).expect("snapshot replacement bytes");
             let journal_before = std::fs::read(&journal_path).expect("snapshot hot journal bytes");
-            let error = Connection::open_existing_with_expected_identity(
+            assert!(!namespace_gate_path.exists());
+            assert!(!namespace_use_path.exists());
+            let error = Connection::open_existing_schema_only_with_expected_identity(
                 database_path.to_string_lossy().into_owned(),
                 leased_identity,
             )
             .await
             .expect_err("identity-bound open must reject the replacement database");
 
-            assert!(matches!(error, FrankenError::CannotOpen { .. }));
+            assert!(matches!(
+                error,
+                FrankenError::ExpectedIdentityMismatch { .. }
+            ));
             assert_eq!(
                 std::fs::read(&database_path).unwrap(),
                 database_before,
@@ -858,6 +865,10 @@ mod tests {
                 std::fs::read(&journal_path).unwrap(),
                 journal_before,
                 "identity refusal must not invalidate or delete the hot journal"
+            );
+            assert!(
+                !namespace_gate_path.exists() && !namespace_use_path.exists(),
+                "identity refusal must precede namespace sidecar creation"
             );
 
             let control_database_path = dir.path().join("identity-bound-control.db");
@@ -892,6 +903,153 @@ mod tests {
         });
     }
 
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn schema_only_expected_identity_missing_main_never_creates_artifacts() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("create missing-main test directory");
+            let identity_path = dir.path().join("identity-source.db");
+            let missing_path = dir.path().join("missing.db");
+            {
+                let seed = rusqlite::Connection::open(&identity_path)
+                    .expect("create identity source database");
+                seed.execute_batch("CREATE TABLE identity_source(value INTEGER);")
+                    .expect("seed identity source database");
+            }
+            let expected_identity = FileIdentity::from_file(
+                &std::fs::File::open(&identity_path).expect("open identity source"),
+            )
+            .expect("read identity source")
+            .expect("Unix files have stable identities");
+
+            let error = Connection::open_existing_schema_only_with_expected_identity(
+                missing_path.to_string_lossy().into_owned(),
+                expected_identity,
+            )
+            .await
+            .expect_err("existing-only schema open must not create a missing main");
+            assert!(matches!(error, FrankenError::CannotOpen { .. }));
+            assert!(
+                native_database_artifacts(&missing_path)
+                    .iter()
+                    .all(|path| !path.exists()),
+                "missing-main refusal must leave main and database sidecars absent"
+            );
+            assert!(!native_suffixed_path(&missing_path, "-fsqlite-ns-gate").exists());
+            assert!(!native_suffixed_path(&missing_path, "-fsqlite-ns-use").exists());
+        });
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn schema_only_expected_identity_is_typed_across_a_b_a_and_retains_main_handle() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("create A/B/A test directory");
+            let database_path = dir.path().join("aba.db");
+            let displaced_a_path = dir.path().join("aba.generation-a.db");
+            let generation_b_path = dir.path().join("aba.generation-b.db");
+            let displaced_b_path = dir.path().join("aba.displaced-b.db");
+
+            {
+                let generation_a =
+                    rusqlite::Connection::open(&database_path).expect("create generation A");
+                generation_a
+                    .execute_batch(
+                        "CREATE TABLE generation_a(value INTEGER);\n                         INSERT INTO generation_a VALUES (17);",
+                    )
+                    .expect("seed generation A");
+                let generation_b =
+                    rusqlite::Connection::open(&generation_b_path).expect("create generation B");
+                generation_b
+                    .execute_batch(
+                        "CREATE TABLE generation_b(value INTEGER);\n                         INSERT INTO generation_b VALUES (29);",
+                    )
+                    .expect("seed generation B");
+            }
+
+            let generation_a_handle =
+                std::fs::File::open(&database_path).expect("retain generation A handle");
+            let generation_a_identity = FileIdentity::from_file(&generation_a_handle)
+                .expect("read generation A identity")
+                .expect("Unix files have stable identities");
+            let generation_b_identity = FileIdentity::from_file(
+                &std::fs::File::open(&generation_b_path).expect("open generation B identity probe"),
+            )
+            .expect("read generation B identity")
+            .expect("Unix files have stable identities");
+            assert_ne!(generation_a_identity, generation_b_identity);
+
+            let generation_a = Connection::open_existing_schema_only_with_expected_identity(
+                database_path.to_string_lossy().into_owned(),
+                generation_a_identity,
+            )
+            .await
+            .expect("A must admit against its retained main handle");
+            let rows = generation_a
+                .query("SELECT value FROM generation_a;")
+                .await
+                .expect("read generation A before pathname replacement");
+            assert_eq!(row_values(&rows[0]), vec![SqliteValue::Integer(17)]);
+
+            std::fs::rename(&database_path, &displaced_a_path)
+                .expect("move generation A away from the canonical name");
+            std::fs::rename(&generation_b_path, &database_path)
+                .expect("install generation B at the canonical name");
+            assert_eq!(
+                generation_a.file_identity().await.unwrap(),
+                Some(generation_a_identity),
+                "the admitted connection must retain the exact compared A handle"
+            );
+
+            let error = Connection::open_existing_schema_only_with_expected_identity(
+                database_path.to_string_lossy().into_owned(),
+                generation_a_identity,
+            )
+            .await
+            .expect_err("expected A must reject installed generation B");
+            assert!(matches!(
+                error,
+                FrankenError::ExpectedIdentityMismatch { .. }
+            ));
+            drop(generation_a);
+
+            let generation_b = Connection::open_existing_schema_only_with_expected_identity(
+                database_path.to_string_lossy().into_owned(),
+                generation_b_identity,
+            )
+            .await
+            .expect("B must admit after the physical A-identity mismatch");
+            assert_eq!(
+                generation_b.file_identity().await.unwrap(),
+                Some(generation_b_identity)
+            );
+
+            std::fs::rename(&database_path, &displaced_b_path)
+                .expect("move generation B away from the canonical name");
+            std::fs::rename(&displaced_a_path, &database_path)
+                .expect("restore generation A at the canonical name");
+            let namespace_error = Connection::open_existing_schema_only_with_expected_identity(
+                database_path.to_string_lossy().into_owned(),
+                generation_a_identity,
+            )
+            .await
+            .expect_err("live B namespace must reject physically matching A");
+            assert!(matches!(namespace_error, FrankenError::CannotOpen { .. }));
+            drop(generation_b);
+
+            let restored_a = Connection::open_existing_schema_only_with_expected_identity(
+                database_path.to_string_lossy().into_owned(),
+                generation_a_identity,
+            )
+            .await
+            .expect("restored exact generation A must admit again");
+            assert_eq!(
+                restored_a.file_identity().await.unwrap(),
+                Some(generation_a_identity)
+            );
+        });
+    }
+
     #[cfg(all(feature = "native", windows))]
     #[test]
     fn windows_expected_identity_refuses_before_any_database_artifact_mutation() {
@@ -922,7 +1080,10 @@ mod tests {
             .await
             .expect_err("wrong expected identity must refuse the candidate database");
 
-            assert!(matches!(error, FrankenError::CannotOpen { .. }));
+            assert!(matches!(
+                error,
+                FrankenError::ExpectedIdentityMismatch { .. }
+            ));
             assert_eq!(
                 snapshot_native_artifacts(&artifacts),
                 before,
@@ -959,7 +1120,10 @@ mod tests {
             .await
             .expect_err("wrong expected identity must refuse schema-only open");
 
-            assert!(matches!(error, FrankenError::CannotOpen { .. }));
+            assert!(matches!(
+                error,
+                FrankenError::ExpectedIdentityMismatch { .. }
+            ));
             assert_eq!(
                 snapshot_native_artifacts(&artifacts),
                 before,
